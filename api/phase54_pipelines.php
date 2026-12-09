@@ -1,0 +1,30 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/../app/bootstrap.php'; require_login();
+header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: no-store, private');
+$uid=(int)current_user()['id']; $id=(string)($_GET['id']??'');
+function p54_reply(int $status,array $data):never{http_response_code($status);echo json_encode($data,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE);exit;}
+if(!preg_match('/^[a-f0-9]{24}$/',$id))p54_reply(400,['ok'=>false,'error'=>'Invalid workspace identifier.']);
+$root=dirname(__DIR__);$source=$root.'/storage/phase43/'.$uid.'/'.$id.'/source.csv';if(!is_file($source))p54_reply(404,['ok'=>false,'error'=>'Workspace not found or inaccessible.']);
+$base=$root.'/storage/phase52/'.$uid.'/'.$id.'/pipelines';if(!is_dir($base)&&!mkdir($base,0750,true)&&!is_dir($base))p54_reply(500,['ok'=>false,'error'=>'Unable to initialize pipeline storage.']);
+$file=$base.'/registry.json';$registry=json_decode((string)@file_get_contents($file),true);if(!is_array($registry))$registry=['pipelines'=>[]];
+if($_SERVER['REQUEST_METHOD']==='GET'){
+ $items=[];foreach(($registry['pipelines']??[]) as $p){$pid=(string)($p['id']??'');if(!preg_match('/^[a-f0-9]{12,32}$/',$pid))continue;$states=glob($base.'/'.$pid.'/state/partition-*.json')?:[];$processed=$failed=$filtered=0;foreach($states as $sf){$st=json_decode((string)@file_get_contents($sf),true)?:[];$processed+=(int)($st['processed']??0);$failed+=(int)($st['failed']??0);$filtered+=(int)($st['filtered']??0);} $out=glob($base.'/'.$pid.'/output/partition-*.jsonl')?:[];$output=0;foreach($out as $of){$h=@fopen($of,'rb');if($h){while(!feof($h))if(fgets($h)!==false)$output++;fclose($h);}}$items[]=['id'=>$pid,'name'=>(string)($p['name']??''),'enabled'=>(bool)($p['enabled']??true),'stages'=>$p['stages']??[],'processed'=>$processed,'failed'=>$failed,'filtered'=>$filtered,'output_events'=>$output];}
+ p54_reply(200,['ok'=>true,'pipelines'=>$items]);
+}
+if($_SERVER['REQUEST_METHOD']!=='POST')p54_reply(405,['ok'=>false,'error'=>'Method not allowed.']);
+if(!hash_equals(csrf_token(),(string)($_SERVER['HTTP_X_CSRF_TOKEN']??'')))p54_reply(403,['ok'=>false,'error'=>'CSRF validation failed.']);
+$raw=(string)file_get_contents('php://input');if(strlen($raw)>32768)p54_reply(413,['ok'=>false,'error'=>'Request exceeds 32 KB.']);$body=json_decode($raw,true);if(!is_array($body))p54_reply(400,['ok'=>false,'error'=>'Invalid JSON.']);$action=(string)($body['action']??'');
+if($action==='save'){
+ $p=$body['pipeline']??null;if(!is_array($p))p54_reply(422,['ok'=>false,'error'=>'Pipeline must be an object.']);$pid=(string)($p['id']??'');if(!preg_match('/^[a-f0-9]{12,32}$/',$pid))p54_reply(422,['ok'=>false,'error'=>'Pipeline ID must be 12–32 lowercase hexadecimal characters.']);$name=trim((string)($p['name']??''));$stages=$p['stages']??[];if($name===''||strlen($name)>80||!is_array($stages)||count($stages)>20)p54_reply(422,['ok'=>false,'error'=>'Invalid pipeline name or stage list.']);$allowed=['filter','rename_metric','multiply_metric','derive_metric','drop_metric','tag'];foreach($stages as $s){
+  if(!is_array($s)||!in_array($s['type']??'', $allowed,true))p54_reply(422,['ok'=>false,'error'=>'Unsupported pipeline stage.']);$type=$s['type'];
+  $validMetric=static fn($v):bool=>is_string($v)&&preg_match('/^[A-Za-z][A-Za-z0-9_]{0,39}$/',$v)===1;
+  if($type==='filter'){if(!$validMetric($s['metric']??null)||!in_array($s['op']??'', ['eq','ne','gt','gte','lt','lte','contains','exists'],true))p54_reply(422,['ok'=>false,'error'=>'Invalid filter stage.']);if(!in_array($s['op'],['contains','exists'],true)&&(!isset($s['value'])||!is_numeric($s['value'])||!is_finite((float)$s['value'])))p54_reply(422,['ok'=>false,'error'=>'Filter value must be finite numeric.']);}
+  elseif(in_array($type,['rename_metric','multiply_metric','drop_metric'],true)){$field=$type==='drop_metric'?'metric':'source';if(!$validMetric($s[$field]??null))p54_reply(422,['ok'=>false,'error'=>'Invalid metric field in pipeline stage.']);if($type==='rename_metric'&&!$validMetric($s['target']??null))p54_reply(422,['ok'=>false,'error'=>'Invalid rename target.']);if($type==='multiply_metric'&&(!isset($s['factor'])||!is_numeric($s['factor'])||!is_finite((float)$s['factor'])))p54_reply(422,['ok'=>false,'error'=>'Scale factor must be finite numeric.']);}
+  elseif($type==='derive_metric'){if(!$validMetric($s['source']??null)||!$validMetric($s['target']??null)||!in_array($s['operation']??'', ['add','subtract','multiply','divide'],true)||!isset($s['operand'])||!is_numeric($s['operand'])||!is_finite((float)$s['operand']))p54_reply(422,['ok'=>false,'error'=>'Invalid derive stage.']);}
+  elseif($type==='tag'){if(!$validMetric($s['key']??null)||!array_key_exists('value',$s)||(!is_string($s['value'])&&!is_numeric($s['value'])&&!is_bool($s['value']))||strlen((string)$s['value'])>120)p54_reply(422,['ok'=>false,'error'=>'Invalid tag stage.']);}
+ }
+ $clean=['id'=>$pid,'name'=>$name,'enabled'=>(bool)($p['enabled']??true),'stages'=>array_values($stages),'updated_at'=>time()];$items=[];foreach(($registry['pipelines']??[]) as $old)if(($old['id']??'')!==$pid)$items[]=$old;$items[]=$clean;$tmp=$file.'.tmp';file_put_contents($tmp,json_encode(['pipelines'=>$items],JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR),LOCK_EX);rename($tmp,$file);p54_reply(200,['ok'=>true,'message'=>'Pipeline saved. Run its worker from the CLI to process new events.','pipeline'=>$clean]);
+}
+if($action==='delete'){$pid=(string)($body['pipeline_id']??'');if(!preg_match('/^[a-f0-9]{12,32}$/',$pid))p54_reply(422,['ok'=>false,'error'=>'Invalid pipeline ID.']);$items=array_values(array_filter($registry['pipelines']??[],fn($p)=>($p['id']??'')!==$pid));file_put_contents($file.'.tmp',json_encode(['pipelines'=>$items],JSON_PRETTY_PRINT|JSON_THROW_ON_ERROR),LOCK_EX);rename($file.'.tmp',$file);p54_reply(200,['ok'=>true,'message'=>'Pipeline removed from registry. Existing output and state files were retained.']);}
+p54_reply(422,['ok'=>false,'error'=>'Unknown action.']);

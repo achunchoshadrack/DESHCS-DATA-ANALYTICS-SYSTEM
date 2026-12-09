@@ -1,0 +1,4 @@
+-- Phase 49 intentionally uses per-user/per-workspace JSONL event logs.
+-- No database migration is required.
+-- Storage: storage/phase49/{user_id}/{24-hex-workspace-id}/events.jsonl
+-- Keep storage/ protected by the existing deny-all storage/.htaccess rule.

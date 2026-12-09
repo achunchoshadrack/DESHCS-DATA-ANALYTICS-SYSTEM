@@ -1,0 +1,4 @@
+# Optional Phase 55 integrations. Install only the broker clients you use.
+cryptography>=42.0
+kafka-python>=2.0.2
+pika>=1.3.2

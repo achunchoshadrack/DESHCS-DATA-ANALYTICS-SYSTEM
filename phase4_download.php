@@ -1,0 +1,2 @@
+<?php
+declare(strict_types=1);require_once __DIR__.'/app/bootstrap.php';require_login();$name=basename((string)($_GET['file']??''));if(!preg_match('/^cleaned_dataset_[0-9]+_[0-9]{8}_[0-9]{6}\.csv$/',$name)){http_response_code(400);exit('Invalid file.');}$path=__DIR__.'/storage/phase4/'.(int)current_user()['id'].'/'.$name;if(!is_file($path)){http_response_code(404);exit('File not found.');}header('Content-Type: text/csv; charset=utf-8');header('Content-Disposition: attachment; filename="'.$name.'"');header('Content-Length: '.filesize($path));readfile($path);exit;

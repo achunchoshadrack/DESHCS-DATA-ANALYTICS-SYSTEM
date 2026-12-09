@@ -1,0 +1,2 @@
+-- Phase 44 uses per-user JSON conversation history inside existing private Phase 43 workspaces.
+-- No new database tables are required. Ensure storage/phase43 remains non-public and writable by PHP.

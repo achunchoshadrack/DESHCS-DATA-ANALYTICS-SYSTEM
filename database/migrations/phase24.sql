@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS phase24_jobs (
+ id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+ user_id BIGINT UNSIGNED NOT NULL,
+ warehouse_id BIGINT UNSIGNED NOT NULL,
+ object_id BIGINT UNSIGNED NOT NULL,
+ source_connection_id BIGINT UNSIGNED NOT NULL,
+ destination_connection_id BIGINT UNSIGNED NOT NULL,
+ source_query MEDIUMTEXT NOT NULL,
+ natural_key VARCHAR(128) NULL,
+ status ENUM('success','failed') NOT NULL,
+ rows_read INT UNSIGNED NOT NULL DEFAULT 0,
+ rows_written INT UNSIGNED NOT NULL DEFAULT 0,
+ rows_skipped INT UNSIGNED NOT NULL DEFAULT 0,
+ error_text VARCHAR(1000) NULL,
+ duration_ms INT UNSIGNED NOT NULL DEFAULT 0,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(id), KEY idx_p24_user(user_id,created_at),
+ CONSTRAINT fk_p24_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+ CONSTRAINT fk_p24_wh FOREIGN KEY(warehouse_id) REFERENCES phase23_warehouses(id) ON DELETE CASCADE,
+ CONSTRAINT fk_p24_obj FOREIGN KEY(object_id) REFERENCES phase23_objects(id) ON DELETE CASCADE,
+ CONSTRAINT fk_p24_src FOREIGN KEY(source_connection_id) REFERENCES phase21_connections(id) ON DELETE CASCADE,
+ CONSTRAINT fk_p24_dst FOREIGN KEY(destination_connection_id) REFERENCES phase21_connections(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

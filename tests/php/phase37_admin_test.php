@@ -1,0 +1,4 @@
+<?php
+declare(strict_types=1);
+require_once dirname(__DIR__,2).'/app/bootstrap.php';require_once dirname(__DIR__,2).'/app/phase37_admin.php';
+$checks=[];$checks['admin role accepted']=p37_is_admin(['role'=>'admin']);$checks['super admin accepted']=p37_is_admin(['role'=>'super_admin']);$checks['analyst denied']=!p37_is_admin(['role'=>'analyst']);$checks['viewer denied']=!p37_is_admin(['role'=>'viewer']);$checks['timezone list available']=in_array('Africa/Douala',timezone_identifiers_list(),true);$checks['backup command CLI guarded']=str_contains(file_get_contents(dirname(__DIR__,2).'/scripts/phase37_backup.php'),"PHP_SAPI!=='cli'");$checks['settings allowlist defined']=str_contains(file_get_contents(dirname(__DIR__,2).'/app/phase37_admin.php'),"'maintenance_mode'");foreach($checks as $name=>$ok)echo ($ok?'PASS':'FAIL').' '.$name.PHP_EOL;exit(in_array(false,$checks,true)?1:0);

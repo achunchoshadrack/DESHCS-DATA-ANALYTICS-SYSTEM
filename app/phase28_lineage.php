@@ -1,0 +1,56 @@
+<?php
+declare(strict_types=1);
+require_once __DIR__.'/phase21_database.php';
+require_once __DIR__.'/phase27_governance.php';
+
+function p28_owned_connection(mysqli $db,int $id,int $uid):array{
+ $q=$db->prepare('SELECT * FROM phase21_connections WHERE id=? AND user_id=?');$q->bind_param('ii',$id,$uid);$q->execute();$r=$q->get_result()->fetch_assoc();if(!$r)throw new RuntimeException('Database connection not found in your workspace.');return $r;
+}
+function p28_quote_ident(string $name,string $engine):string{
+ if($engine==='mysql')return '`'.str_replace('`','``',$name).'`';
+ if($engine==='sqlsrv')return '['.str_replace(']',']]', $name).']';
+ return '"'.str_replace('"','""',$name).'"';
+}
+function p28_list_tables(PDO $pdo,string $engine):array{
+ if($engine==='mysql')$sql='SELECT TABLE_SCHEMA AS schema_name,TABLE_NAME AS table_name,TABLE_TYPE AS table_type FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME';
+ elseif($engine==='pgsql')$sql="SELECT table_schema AS schema_name,table_name,table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema,table_name";
+ else{$sql='SELECT TABLE_SCHEMA AS schema_name,TABLE_NAME AS table_name,TABLE_TYPE AS table_type FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_CATALOG=DB_NAME() AND TABLE_TYPE IN (\'BASE TABLE\',\'VIEW\') ORDER BY TABLE_SCHEMA,TABLE_NAME';}
+ return $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+}
+function p28_discover_columns(PDO $pdo,string $engine,string $schema,string $table):array{
+ if($engine==='mysql'){$sql='SELECT COLUMN_NAME AS column_name, COLUMN_TYPE AS data_type, IS_NULLABLE AS is_nullable, COLUMN_KEY AS column_key FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION';}
+ elseif($engine==='pgsql'){$sql="SELECT c.column_name,c.data_type,c.is_nullable,CASE WHEN EXISTS (SELECT 1 FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage k ON k.constraint_catalog=tc.constraint_catalog AND k.constraint_schema=tc.constraint_schema AND k.constraint_name=tc.constraint_name AND k.table_schema=tc.table_schema AND k.table_name=tc.table_name WHERE tc.constraint_type='PRIMARY KEY' AND tc.table_schema=c.table_schema AND tc.table_name=c.table_name AND k.column_name=c.column_name) THEN 'PRI' ELSE '' END AS column_key FROM information_schema.columns c WHERE c.table_schema=? AND c.table_name=? ORDER BY c.ordinal_position";}
+ else{$sql="SELECT c.COLUMN_NAME AS column_name,c.DATA_TYPE AS data_type,c.IS_NULLABLE AS is_nullable,CASE WHEN k.COLUMN_NAME IS NULL THEN '' ELSE 'PRI' END AS column_key FROM INFORMATION_SCHEMA.COLUMNS c LEFT JOIN (SELECT ku.TABLE_CATALOG,ku.TABLE_SCHEMA,ku.TABLE_NAME,ku.COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku ON tc.CONSTRAINT_CATALOG=ku.CONSTRAINT_CATALOG AND tc.CONSTRAINT_SCHEMA=ku.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME=ku.CONSTRAINT_NAME AND tc.TABLE_SCHEMA=ku.TABLE_SCHEMA AND tc.TABLE_NAME=ku.TABLE_NAME WHERE tc.CONSTRAINT_TYPE='PRIMARY KEY') k ON k.TABLE_CATALOG=c.TABLE_CATALOG AND k.TABLE_SCHEMA=c.TABLE_SCHEMA AND k.TABLE_NAME=c.TABLE_NAME AND k.COLUMN_NAME=c.COLUMN_NAME WHERE c.TABLE_CATALOG=DB_NAME() AND c.TABLE_SCHEMA=? AND c.TABLE_NAME=? ORDER BY c.ORDINAL_POSITION";}
+ $st=$pdo->prepare($sql);$st->execute([$schema,$table]);return $st->fetchAll(PDO::FETCH_ASSOC);
+}
+function p28_upsert_asset(mysqli $db,int $uid,string $name,string $type,string $system,string $description=''):int{
+ $q=$db->prepare('SELECT id FROM phase27_assets WHERE user_id=? AND asset_name=? AND asset_type=? AND system_name=? ORDER BY id LIMIT 1');$q->bind_param('isss',$uid,$name,$type,$system);$q->execute();$r=$q->get_result()->fetch_assoc();if($r)return (int)$r['id'];
+ $q=$db->prepare("INSERT INTO phase27_assets(user_id,asset_name,asset_type,system_name,description,owner_name,classification) VALUES(?,?,?,?,?,'Auto-discovered','internal')");$q->bind_param('issss',$uid,$name,$type,$system,$description);$q->execute();$id=(int)$db->insert_id;p27_audit($db,$uid,'asset_auto_discovered',$type,$id,$name);return $id;
+}
+function p28_scan_connection(mysqli $db,int $uid,int $connectionId):array{
+ $row=p28_owned_connection($db,$connectionId,$uid);$pdo=p21_pdo($row);$tables=p28_list_tables($pdo,(string)$row['engine']);$registered=0;$columnCount=0;$system=(string)$row['name'].' · '.(string)$row['database_name'];
+ foreach($tables as $t){$table=(string)$t['table_name'];$schema=(string)$t['schema_name'];if($table==='')continue;$assetName=$schema!==''?$schema.'.'.$table:$table;$assetId=p28_upsert_asset($db,$uid,$assetName,'table',$system,'Automatically discovered from '.$row['engine'].' connection '.$row['name']);$cols=p28_discover_columns($pdo,(string)$row['engine'],$schema,$table);foreach($cols as $c){$cn=(string)$c['column_name'];if(!preg_match('/^[A-Za-z_][A-Za-z0-9_]{0,127}$/',$cn))continue;$dt=substr((string)$c['data_type'],0,100);$nullable=strtoupper((string)$c['is_nullable'])==='YES'?1:0;$key=strtoupper((string)($c['column_key']??''))==='PRI'?1:0;$q=$db->prepare('INSERT INTO phase27_columns(user_id,asset_id,column_name,data_type,is_nullable,is_key,sensitivity,business_definition) VALUES(?,?,?,?,?,? ,\'none\',\'\') ON DUPLICATE KEY UPDATE data_type=VALUES(data_type),is_nullable=VALUES(is_nullable),is_key=VALUES(is_key)');$q->bind_param('iissii',$uid,$assetId,$cn,$dt,$nullable,$key);$q->execute();$columnCount++;}$registered++;}
+ p27_audit($db,$uid,'schema_scan_completed','connection',$connectionId,'Discovered '.$registered.' tables and '.$columnCount.' columns');return ['tables'=>$registered,'columns'=>$columnCount,'connection'=>$row['name']];
+}
+function p28_extract_sources(string $sql):array{
+ // Deliberately limited dependency recognizer: simple FROM/JOIN identifiers, optionally schema-qualified.
+ preg_match_all('/\b(?:FROM|JOIN)\s+([`"\[]?)([A-Za-z_][A-Za-z0-9_]*)(?:\1\s*\.\s*[`"\[]?([A-Za-z_][A-Za-z0-9_]*)[`"\]]?)?/i',$sql,$m,PREG_SET_ORDER);$out=[];foreach($m as $x){$name=!empty($x[3])?$x[2].'.'.$x[3]:$x[2];$out[strtolower($name)]=$name;}return array_values($out);
+}
+function p28_upsert_edge(mysqli $db,int $uid,int $src,int $dst,string $name,string $detail):bool{
+ if($src===$dst)return false;$q=$db->prepare('SELECT id FROM phase27_lineage WHERE user_id=? AND source_asset_id=? AND target_asset_id=? AND transformation_name=? LIMIT 1');$q->bind_param('iiis',$uid,$src,$dst,$name);$q->execute();if($q->get_result()->fetch_assoc())return false;$q=$db->prepare('INSERT INTO phase27_lineage(user_id,source_asset_id,target_asset_id,transformation_name,transformation_detail) VALUES(?,?,?,?,?)');$q->bind_param('iiiss',$uid,$src,$dst,$name,$detail);$q->execute();p27_audit($db,$uid,'lineage_auto_discovered','lineage',(int)$db->insert_id,$name);return true;
+}
+function p28_sync_etl(mysqli $db,int $uid):int{
+ $q=$db->prepare('SELECT p.*,s.name source_name,s.database_name source_db,s.engine source_engine,d.name dest_name,d.database_name dest_db,d.engine dest_engine FROM phase22_pipelines p JOIN phase21_connections s ON s.id=p.source_connection_id JOIN phase21_connections d ON d.id=p.destination_connection_id WHERE p.user_id=? ORDER BY p.id');$q->bind_param('i',$uid);$q->execute();$rows=$q->get_result()->fetch_all(MYSQLI_ASSOC);$count=0;
+ foreach($rows as $p){$sysSrc=$p['source_name'].' · '.$p['source_db'];$sysDst=$p['dest_name'].' · '.$p['dest_db'];$destId=p28_upsert_asset($db,$uid,(string)$p['destination_table'],'table',$sysDst,'ETL destination table');$pipeId=p28_upsert_asset($db,$uid,(string)$p['name'],'pipeline','DESHCS ETL','Automatically synchronized from Phase 22');$count+=(int)p28_upsert_edge($db,$uid,$pipeId,$destId,'ETL writes destination','Configured destination table: '.$p['destination_table']);
+  foreach(p28_extract_sources((string)$p['source_query']) as $source){$srcId=p28_upsert_asset($db,$uid,$source,'table',$sysSrc,'Source table inferred from Phase 22 SELECT query');$count+=(int)p28_upsert_edge($db,$uid,$srcId,$pipeId,'ETL reads source','Best-effort FROM/JOIN detection from configured SELECT query.');}
+ }
+ p27_audit($db,$uid,'etl_lineage_synchronized','pipeline',null,'Synchronized '.count($rows).' Phase 22 pipelines');return $count;
+}
+function p28_sync_warehouse(mysqli $db,int $uid):int{
+ $count=0;
+ $q=$db->prepare('SELECT j.*,w.name warehouse_name,o.object_name,s.name source_name,s.database_name source_db,d.name dest_name,d.database_name dest_db FROM phase24_jobs j JOIN phase23_warehouses w ON w.id=j.warehouse_id JOIN phase23_objects o ON o.id=j.object_id JOIN phase21_connections s ON s.id=j.source_connection_id JOIN phase21_connections d ON d.id=j.destination_connection_id WHERE j.user_id=?');$q->bind_param('i',$uid);$q->execute();$jobs=$q->get_result()->fetch_all(MYSQLI_ASSOC);
+ foreach($jobs as $j){$srcSystem=$j['source_name'].' · '.$j['source_db'];$dstSystem=$j['dest_name'].' · '.$j['dest_db'];$srcs=p28_extract_sources((string)$j['source_query']);$dst=p28_upsert_asset($db,$uid,(string)$j['object_name'],'table',$dstSystem,'Physical warehouse object: '.$j['warehouse_name']);$proc=p28_upsert_asset($db,$uid,'Warehouse load '.$j['object_name'],'pipeline','DESHCS Warehouse','Automatically synchronized from Phase 24 execution history');$count+=(int)p28_upsert_edge($db,$uid,$proc,$dst,'Warehouse load writes target','Warehouse: '.$j['warehouse_name'].'; execution status: '.$j['status']);foreach($srcs as $s){$sid=p28_upsert_asset($db,$uid,$s,'table',$srcSystem,'Source inferred from Phase 24 SELECT query');$count+=(int)p28_upsert_edge($db,$uid,$sid,$proc,'Warehouse load reads source','Best-effort FROM/JOIN detection from configured SELECT query.');}}
+ $q=$db->prepare('SELECT j.*,w.name warehouse_name,o.object_name,s.name source_name,s.database_name source_db,d.name dest_name,d.database_name dest_db FROM phase25_jobs j JOIN phase23_warehouses w ON w.id=(SELECT warehouse_id FROM phase23_objects WHERE id=j.object_id LIMIT 1) JOIN phase23_objects o ON o.id=j.object_id JOIN phase21_connections s ON s.id=j.source_connection_id JOIN phase21_connections d ON d.id=j.destination_connection_id WHERE j.user_id=?');$q->bind_param('i',$uid);$q->execute();$jobs=$q->get_result()->fetch_all(MYSQLI_ASSOC);
+ foreach($jobs as $j){$srcSystem=$j['source_name'].' · '.$j['source_db'];$dstSystem=$j['dest_name'].' · '.$j['dest_db'];$dst=p28_upsert_asset($db,$uid,(string)$j['object_name'],'table',$dstSystem,'Automated warehouse target: '.$j['warehouse_name']);$proc=p28_upsert_asset($db,$uid,(string)$j['name'],'pipeline','DESHCS Incremental Warehouse','Automatically synchronized from Phase 25 job definition');$count+=(int)p28_upsert_edge($db,$uid,$proc,$dst,'Incremental load writes target','Watermark column: '.$j['watermark_column'].'; last status: '.$j['last_status']);foreach(p28_extract_sources((string)$j['source_query']) as $s){$sid=p28_upsert_asset($db,$uid,$s,'table',$srcSystem,'Source inferred from Phase 25 SELECT query');$count+=(int)p28_upsert_edge($db,$uid,$sid,$proc,'Incremental load reads source','Best-effort FROM/JOIN detection; watermark: '.$j['watermark_column']);}}
+ p27_audit($db,$uid,'warehouse_lineage_synchronized','pipeline',null,'Synchronized Phase 24/25 warehouse job definitions');return $count;
+}
